@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>My Portfolio Tracker</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/recharts@2.12.0/umd/Recharts.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet"/>
+  <style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#f7f5f0;}</style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useMemo, useEffect } = React;
+    const {
+      PieChart, Pie, Cell, Tooltip: RTooltip, Legend, ResponsiveContainer,
+      BarChart, Bar, XAxis, YAxis, CartesianGrid,
+      ComposedChart, Area,
+    } = Recharts;
+
+// ─── Tokens ──────────────────────────────────────────────────────────────────
+const C = {
+  pageBg:"#f7f5f0", cardBg:"#ffffff", cardBorder:"#e8e3db",
+  tabBar:"#eeeae3", rowEven:"#f9f7f4",
+  txtPrimary:"#1e293b", txtSecond:"#475569", txtMuted:"#94a3b8",
+  shadow:"0 1px 3px rgba(0,0,0,0.06),0 4px 16px rgba(0,0,0,0.05)",
+  shadowSm:"0 1px 3px rgba(0,0,0,0.08)", grid:"#ede9e2",
+};
+const PALETTE = ["#6366f1","#06b6d4","#10b981","#f59e0b","#ef4444","#8b5cf6","#ec4899","#14b8a6","#f97316","#64748b"];
+const GREEN="#10b981", RED="#ef4444", BLUE="#6366f1", CYAN="#06b6d4", AMBER="#f59e0b", PURPLE="#8b5cf6", TEAL="#14b8a6";
+
+const safeNum = v => { const n = typeof v==="string"?parseFloat(v):Number(v); return isNaN(n)||!isFinite(n)?0:n; };
+const fmt    = n => safeNum(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmtPct = n => { const v=safeNum(n); return (v>=0?"+":"")+v.toFixed(2)+"%"; };
+const fmtUSD = n => "$"+fmt(n);
+const fmtINR = n => "₹"+safeNum(n).toLocaleString("en-IN",{minimumFractionDigits:0,maximumFractionDigits:0});
+const fmtAUD = n => "A$"+fmt(n);
+
+// ─── Yahoo Finance API helpers ────────────────────────────────────────────────
+async function yfFetch(symbol, range, interval="1wk") {
+  const sym = encodeURIComponent(symbol);
+  const url  = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=${interval}&range=${range}`;
+  const res  = await fetch(url, { headers:{"Accept":"application/json"} });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+function yfParse(d) {
+  const result = d?.chart?.result?.[0];
+  if (!result) return [];
+  const ts     = result.timestamp ?? [];
+  const closes = result.indicators?.quote?.[0]?.close ?? [];
+  return ts
+    .map((t,i) => ({ date: new Date(t*1000), close: closes[i] }))
+    .filter(p => p.close != null)
+    .sort((a,b) => a.date - b.date);
+}
+
+function findClosest(data, targetDate) {
+  let best = null, minDiff = Infinity;
+  for (const p of data) {
+    const diff = Math.abs(p.date - targetDate);
+    if (diff < minDiff) { minDiff = diff; best = p; }
+  }
+  return best;
+}
+
+async function fetchAllReturns(symbol) {
+  try {
+    const d    = await yfFetch(symbol, "5y", "1wk");
+    const data = yfParse(d);
+    if (data.length < 4) return { ytd:null, r1y:null, r3y:null, r5y:null };
+
+    const last    = data[data.length - 1];
+    const current = last.close;
+    const now     = last.date;
+    const thisYear = now.getFullYear();
+
+    const prevYearData = data.filter(p => p.date.getFullYear() < thisYear);
+    const ytdBase = prevYearData.length ? prevYearData[prevYearData.length-1].close : null;
+
+    const ago = yrs => { const d=new Date(now); d.setFullYear(d.getFullYear()-yrs); return d; };
+    const r1yBase = findClosest(data.filter(p => p.date < now), ago(1))?.close ?? null;
+    const r3yBase = findClosest(data.filter(p => p.date < now), ago(3))?.close ?? null;
+    const r5yBase = findClosest(data.filter(p => p.date < now), ago(5))?.close ?? null;
+
+    const pct      = base => base ? (current-base)/base*100 : null;
+    const annPct   = (base, yrs) => base ? (Math.pow(current/base, 1/yrs)-1)*100 : null;
+
+    return {
+      ytd: pct(ytdBase),
+      r1y: pct(r1yBase),
+      r3y: annPct(r3yBase, 3),
+      r5y: annPct(r5yBase, 5),
+    };
+  } catch { return { ytd:null, r1y:null, r3y:null, r5y:null }; }
+}
+
+async function fetchQuotes(symbols) {
+  const syms = symbols.map(encodeURIComponent).join(",");
+  const url  = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${syms}`;
+  const res  = await fetch(url, { headers:{"Accept":"application/json"} });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return data?.quoteResponse?.result ?? [];
+}
+
+async function fetchYFWeekly(symbol) {
+  try {
+    const d    = await yfFetch(symbol, "5y", "1wk");
+    const data = yfParse(d);
+    return data.map(p => ({
+      date : p.date.toISOString().split("T")[0],
+      close: p.close,
+    }));
+  } catch { return null; }
+}
+
+// ─── Benchmark config ─────────────────────────────────────────────────────────
+const BM_CFG = [
+  {name:"S&P 500",    sym:"SPY",   color:BLUE},
+  {name:"Nasdaq 100", sym:"QQQ",   color:PURPLE},
+  {name:"Nifty 50",   sym:"^NSEI", color:AMBER},
+  {name:"ASX 200",    sym:"^AXJO", color:TEAL},
+  {name:"MSCI World", sym:"URTH",  color:GREEN},
+];
+
+// ─── Metric tooltips ──────────────────────────────────────────────────────────
+const TIP = {
+  pe:     { label:"Price-to-Earnings (P/E)",  plain:"How much investors pay per $1 of profit. Lower = cheaper, higher = growth premium.", formula:"P/E = Stock Price ÷ EPS", good:"< 20 value · 20–35 growth · > 50 expensive" },
+  ytd:    { label:"YTD Return",               plain:"Total % gain/loss from Jan 1 to today.",formula:"(Current − Jan 1 Price) ÷ Jan 1 Price × 100", good:"Compare to live S&P 500 YTD in the Analytics tab" },
+  r1y:    { label:"1-Year Return",            plain:"Total gain/loss over the past 12 months.",formula:"(Current − Price 1yr ago) ÷ Price 1yr ago × 100", good:"Beat S&P 500 1Y to outperform" },
+  r3y:    { label:"3-Year Ann. Return",       plain:"Average yearly return over 3 years.",formula:"(Ending/Beginning)^(1/3) − 1", good:"S&P 500 3Y historical avg ~10%" },
+  r5y:    { label:"5-Year Ann. Return",       plain:"Average yearly return over 5 years — best long-term indicator.",formula:"(Ending/Beginning)^(1/5) − 1", good:"S&P 500 5Y historical avg ~14%" },
+  vol:    { label:"Annual Volatility (σ)",    plain:"How wildly portfolio swings in a year. Estimated from beta × market volatility.",formula:"σ ≈ Portfolio Beta × 15%", good:"< 12% low · 12–20% moderate · > 25% high" },
+  maxdd:  { label:"Max Drawdown (est.)",      plain:"Worst peak-to-trough fall in a severe crash scenario. Uses 2022 bear market as reference.",formula:"−(Beta × 19.4% market drawdown)", good:"< −10% manageable · > −35% extreme risk" },
+  downdev:{ label:"Downside Deviation",       plain:"Volatility of only the bad (negative) days. Used in Sortino Ratio.",formula:"σ of returns below 0% (annualised)", good:"< 8% low · 8–15% moderate · > 20% high downside" },
+  var95:  { label:"Value at Risk (95%)",      plain:"Max loss expected on 95/100 normal days in dollar terms.",formula:"Portfolio × Daily Vol × 1.645", good:"Lower is better. On worst 5% of days, losses exceed this." },
+  var99:  { label:"Value at Risk (99%)",      plain:"More extreme: loss on 99/100 days. Stress / crash-day estimate.",formula:"Portfolio × Daily Vol × 2.326", good:"This is a realistic single bad day loss in a crash." },
+  hhi:    { label:"HHI Concentration Score",  plain:"Sum of squared position weights × 10,000. High = very concentrated.",formula:"HHI = Σ(weight²) × 10,000", good:"< 1,000 diversified · 1,000–2,500 moderate · > 2,500 concentrated" },
+};
+
+function InfoTip({ tipKey }) {
+  const [show, setShow] = useState(false);
+  const tip = TIP[tipKey]; if (!tip) return null;
+  return (
+    <span style={{position:"relative",display:"inline-flex",alignItems:"center",marginLeft:4}}
+      onMouseEnter={()=>setShow(true)} onMouseLeave={()=>setShow(false)}>
+      <span style={{display:"inline-flex",alignItems:"center",justifyContent:"center",width:14,height:14,borderRadius:"50%",background:"rgba(99,102,241,0.12)",color:BLUE,fontSize:9,fontWeight:800,cursor:"help",border:"1px solid rgba(99,102,241,0.25)"}}>?</span>
+      {show&&(
+        <div style={{position:"absolute",bottom:"calc(100% + 8px)",left:"50%",transform:"translateX(-50%)",background:"#1e293b",color:"#e2e8f0",borderRadius:12,padding:"12px 14px",width:280,zIndex:9999,boxShadow:"0 8px 30px rgba(0,0,0,0.3)",fontSize:11,lineHeight:1.55,pointerEvents:"none"}}>
+          <div style={{fontWeight:700,color:"#f1f5f9",fontSize:12,marginBottom:6}}>{tip.label}</div>
+          <div style={{marginBottom:8,color:"#cbd5e1"}}>{tip.plain}</div>
+          <div style={{background:"rgba(255,255,255,0.07)",borderRadius:7,padding:"6px 8px",fontFamily:"monospace",fontSize:10,color:"#93c5fd",marginBottom:7}}>{tip.formula}</div>
+          <div style={{color:"#86efac",fontSize:10}}>{tip.good}</div>
+          <div style={{position:"absolute",bottom:-6,left:"50%",transform:"translateX(-50%)",width:0,height:0,borderLeft:"6px solid transparent",borderRight:"6px solid transparent",borderTop:"6px solid #1e293b"}}/>
+        </div>
+      )}
+    </span>
+  );
+}
+
+// ─── GICS map ─────────────────────────────────────────────────────────────────
+const GICS_MAP = {
+  GOOGL:"Communication Services",GOOG:"Communication Services",META:"Communication Services",
+  NFLX:"Communication Services",DIS:"Communication Services",T:"Communication Services",
+  VZ:"Communication Services",CMCSA:"Communication Services",SPOT:"Communication Services",SNAP:"Communication Services",
+  AMZN:"Consumer Discretionary",TSLA:"Consumer Discretionary",HD:"Consumer Discretionary",
+  MCD:"Consumer Discretionary",NKE:"Consumer Discretionary",SBUX:"Consumer Discretionary",
+  TGT:"Consumer Discretionary",LOW:"Consumer Discretionary",BKNG:"Consumer Discretionary",
+  ABNB:"Consumer Discretionary",UBER:"Consumer Discretionary",RIVN:"Consumer Discretionary",
+  PG:"Consumer Staples",KO:"Consumer Staples",PEP:"Consumer Staples",
+  WMT:"Consumer Staples",COST:"Consumer Staples",PM:"Consumer Staples",
+  XOM:"Energy",CVX:"Energy",COP:"Energy",EOG:"Energy",SLB:"Energy",OXY:"Energy",
+  JPM:"Financials",BAC:"Financials",WFC:"Financials",GS:"Financials",MS:"Financials",
+  BLK:"Financials",V:"Financials",MA:"Financials",AXP:"Financials",C:"Financials",
+  SCHW:"Financials",COF:"Financials","BRK.B":"Financials",SOFI:"Financials",
+  JNJ:"Health Care",UNH:"Health Care",PFE:"Health Care",ABBV:"Health Care",
+  MRK:"Health Care",TMO:"Health Care",ABT:"Health Care",LLY:"Health Care",
+  BMY:"Health Care",AMGN:"Health Care",GILD:"Health Care",MRNA:"Health Care",NBIS:"Health Care",
+  HON:"Industrials",UPS:"Industrials",BA:"Industrials",RTX:"Industrials",
+  CAT:"Industrials",DE:"Industrials",GE:"Industrials",LMT:"Industrials",FDX:"Industrials",
+  AAPL:"Information Technology",MSFT:"Information Technology",NVDA:"Information Technology",
+  AVGO:"Information Technology",ORCL:"Information Technology",INTC:"Information Technology",
+  AMD:"Information Technology",QCOM:"Information Technology",TXN:"Information Technology",
+  IBM:"Information Technology",CRM:"Information Technology",ADBE:"Information Technology",
+  NOW:"Information Technology",CSCO:"Information Technology",PLTR:"Information Technology",
+  PANW:"Information Technology",CRWD:"Information Technology",NET:"Information Technology",
+  DDOG:"Information Technology",SNOW:"Information Technology",MDB:"Information Technology",
+  LIN:"Materials",APD:"Materials",SHW:"Materials",FCX:"Materials",NEM:"Materials",
+  PLD:"Real Estate",AMT:"Real Estate",CCI:"Real Estate",EQIX:"Real Estate",SPG:"Real Estate",
+  NEE:"Utilities",DUK:"Utilities",SO:"Utilities",D:"Utilities",AEP:"Utilities",
+};
+const SECTOR_COLORS = {
+  "Information Technology":BLUE,"Health Care":GREEN,"Financials":"#0ea5e9",
+  "Consumer Discretionary":AMBER,"Consumer Staples":"#84cc16",
+  "Communication Services":PURPLE,"Industrials":"#f97316","Energy":RED,
+  "Materials":"#a16207","Real Estate":CYAN,"Utilities":"#6b7280","Unknown":C.txtMuted,
+};
+const getSector = t => (t && GICS_MAP[t.toUpperCase()]) || "Unknown";
+const secColor  = s => SECTOR_COLORS[s] || C.txtMuted;
+
+// ─── Aggregate duplicate tickers ──────────────────────────────────────────────
+function aggregateStocks(list) {
+  const map = {};
+  list.forEach(s => {
+    const k = (s.ticker||"").toUpperCase(); if (!k) return;
+    if (map[k]) {
+      const tot = map[k].shares + safeNum(s.shares);
+      const wac = tot > 0 ? (map[k].avgCost*map[k].shares + safeNum(s.avgCost)*safeNum(s.shares))/tot : 0;
+      const oldest = [map[k].purchaseDate, s.purchaseDate].filter(Boolean).sort()[0] || null;
+      map[k] = { ...map[k], shares:tot, avgCost:wac, purchaseDate:oldest };
+    } else {
+      map[k] = { ...s, shares:safeNum(s.shares), avgCost:safeNum(s.avgCost) };
+    }
+  });
+  return Object.values(map);
+}
+
+// ─── Demo data ────────────────────────────────────────────────────────────────
+const DEMO_STOCKS = [
+  {ticker:"AAPL", name:"Apple Inc.",       shares:10,  avgCost:150,  currentPrice:189.5, dailyChange:0.82,  sector:"Information Technology",  pe:29.5,  ytdReturn:18.2,  return1y:22.4, return3y:15.8, return5y:28.3, purchaseDate:"2021-03-15"},
+  {ticker:"NVDA", name:"NVIDIA Corp.",     shares:5,   avgCost:220,  currentPrice:875.0, dailyChange:2.10,  sector:"Information Technology",  pe:65.2,  ytdReturn:82.5,  return1y:214.0,return3y:88.2, return5y:67.4, purchaseDate:"2022-08-10"},
+  {ticker:"MSFT", name:"Microsoft Corp.",  shares:8,   avgCost:280,  currentPrice:415.0, dailyChange:0.45,  sector:"Information Technology",  pe:36.8,  ytdReturn:15.3,  return1y:42.1, return3y:22.6, return5y:32.1, purchaseDate:"2020-11-20"},
+  {ticker:"JPM",  name:"JPMorgan Chase",   shares:12,  avgCost:140,  currentPrice:198.0, dailyChange:-0.30, sector:"Financials",               pe:12.4,  ytdReturn:22.1,  return1y:31.5, return3y:18.2, return5y:15.4, purchaseDate:"2021-06-01"},
+  {ticker:"LLY",  name:"Eli Lilly & Co.",  shares:3,   avgCost:450,  currentPrice:780.0, dailyChange:1.20,  sector:"Health Care",              pe:88.6,  ytdReturn:45.2,  return1y:58.3, return3y:42.1, return5y:39.8, purchaseDate:"2022-01-14"},
+  {ticker:"AMZN", name:"Amazon.com",       shares:6,   avgCost:130,  currentPrice:185.0, dailyChange:0.95,  sector:"Consumer Discretionary",   pe:44.2,  ytdReturn:25.8,  return1y:62.3, return3y:8.4,  return5y:15.2, purchaseDate:"2021-09-07"},
+  {ticker:"XOM",  name:"Exxon Mobil",      shares:15,  avgCost:95,   currentPrice:112.0, dailyChange:-0.60, sector:"Energy",                   pe:14.8,  ytdReturn:8.2,   return1y:12.4, return3y:28.6, return5y:11.8, purchaseDate:"2022-04-22"},
+  {ticker:"META", name:"Meta Platforms",   shares:4,   avgCost:280,  currentPrice:505.0, dailyChange:1.80,  sector:"Communication Services",   pe:26.8,  ytdReturn:42.6,  return1y:155.2,return3y:15.4, return5y:18.2, purchaseDate:"2023-02-01"},
+  {ticker:"PLTR", name:"Palantir Tech.",   shares:50,  avgCost:16,   currentPrice:22.0,  dailyChange:3.10,  sector:"Information Technology",   pe:null,  ytdReturn:35.0,  return1y:168.0,return3y:null, return5y:null, purchaseDate:"2023-07-19"},
+];
+const DEMO_CASH = [
+  {id:1, name:"US Savings Account",  amount:"5000",   currency:"USD"},
+  {id:2, name:"Emergency Fund (INR)",amount:"200000", currency:"INR"},
+];
+const DEMO_GOLD = [
+  {id:1, name:"Gold Jewellery", grams:"25", purchasePrice:"8500"},
+  {id:2, name:"Digital Gold",   grams:"10", purchasePrice:"7200"},
+];
+const DEMO_NPS  = [{id:1, name:"NPS Tier 1 — HDFC", totalInvested:"500000", currentValue:"720000", startDate:"2018-04-01"}];
+const DEMO_SUPER= [{id:1, name:"AustralianSuper",  totalContributed:"45000", currentValue:"62000",  employer:"Acme Corp."}];
+
+// ─── Portfolio value timeline ─────────────────────────────────────────────────
+function buildPortfolioTimeline(stocks, priceHistory) {
+  if (!stocks.length) return [];
+
+  const tickers = [...new Set(stocks.map(s => s.ticker))];
+  const allLoaded = tickers.every(t => Array.isArray(priceHistory[t]) && priceHistory[t].length > 0);
+
+  if (allLoaded) {
+    const lookup = {};
+    tickers.forEach(t => {
+      lookup[t] = {};
+      (priceHistory[t] || []).forEach(p => { lookup[t][p.date] = p.close; });
+    });
+
+    const allDates = [...new Set(
+      tickers.flatMap(t => Object.keys(lookup[t]))
+    )].sort();
+
+    const sortedDates = {};
+    tickers.forEach(t => { sortedDates[t] = Object.keys(lookup[t]).sort(); });
+
+    const ptrs = {};
+    tickers.forEach(t => { ptrs[t] = 0; });
+
+    return allDates.map(date => {
+      tickers.forEach(t => {
+        const sd = sortedDates[t];
+        while (ptrs[t] + 1 < sd.length && sd[ptrs[t] + 1] <= date) ptrs[t]++;
+      });
+      let value = 0, cost = 0;
+      stocks.forEach(s => {
+        if (s.purchaseDate && s.purchaseDate > date) return;
+        const sd = sortedDates[s.ticker];
+        if (!sd || !sd.length) return;
+        const bestDate = sd[ptrs[s.ticker]];
+        if (!bestDate || bestDate > date) return;
+        const price = lookup[s.ticker][bestDate];
+        if (price) {
+          value += safeNum(s.shares) * price;
+          cost  += safeNum(s.shares) * safeNum(s.avgCost);
+        }
+      });
+      return {
+        date : new Date(date).toLocaleDateString("en-US",{month:"short",year:"2-digit"}),
+        value: value > 0 ? Math.round(value) : null,
+        cost : cost  > 0 ? Math.round(cost)  : null,
+      };
+    }).filter(p => p.value != null);
+  }
+
+  const withDate = stocks.filter(s => s.purchaseDate);
+  if (!withDate.length) return [];
+
+  const allDates  = [...new Set(withDate.map(s => s.purchaseDate))].sort();
+  const firstDate = new Date(allDates[0]);
+  const today     = new Date();
+  const points    = [];
+  const d = new Date(firstDate.getFullYear(), firstDate.getMonth(), 1);
+  while (d <= today) {
+    const ds    = d.toISOString().split("T")[0];
+    const held  = stocks.filter(s => !s.purchaseDate || s.purchaseDate <= ds);
+    const cost  = held.reduce((sum,h) => sum + safeNum(h.shares)*safeNum(h.avgCost), 0);
+    const value = held.reduce((sum,h) => sum + safeNum(h.shares)*safeNum(h.currentPrice), 0);
+    if (cost > 0) points.push({
+      date : d.toLocaleDateString("en-US",{month:"short",year:"2-digit"}),
+      value: Math.round(value),
+      cost : Math.round(cost),
+    });
+    d.setMonth(d.getMonth()+1);
+  }
+  return points;
+}
+
+// ─── Charts ───────────────────────────────────────────────────────────────────
+function DonutChart({ data, height=240 }) {
+  if (!data?.length) return <div style={{height,display:"flex",alignItems:"center",justifyContent:"center",color:C.txtMuted,fontSize:13}}>No data</div>;
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <PieChart>
+        <Pie data={data} cx="50%" cy="44%" innerRadius="50%" outerRadius="72%" dataKey="value" paddingAngle={2}>
+          {data.map((e,i) => <Cell key={i} fill={e.color} stroke="none"/>)}
+        </Pie>
+        <RTooltip formatter={(v,n)=>[`$${fmt(v)}`,n]} contentStyle={{background:C.cardBg,border:`1px solid ${C.cardBorder}`,borderRadius:10,fontSize:12}}/>
+        <Legend iconType="circle" iconSize={9} formatter={v=><span style={{color:C.txtSecond,fontSize:11}}>{v}</span>}/>
+      </PieChart>
+    </ResponsiveContainer>
+  );
+}
+
+function HorizBarChart({ data, valueKey, labelKey, height=200, colorFn, valueFmt }) {
+  if (!data?.length) return null;
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <BarChart layout="vertical" data={data} margin={{top:2,right:20,left:10,bottom:2}}>
+        <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke={C.grid}/>
+        <XAxis type="number" tick={{fill:C.txtMuted,fontSize:10}} tickFormatter={valueFmt||(v=>v)} axisLine={false} tickLine={false}/>
+        <YAxis type="category" dataKey={labelKey} tick={{fill:C.txtSecond,fontSize:11,fontWeight:600}} width={64} axisLine={false} tickLine={false}/>
+        <RTooltip formatter={v=>[valueFmt?valueFmt(v):v,""]} contentStyle={{background:C.cardBg,border:`1px solid ${C.cardBorder}`,borderRadius:10,fontSize:12}}/>
+        <Bar dataKey={valueKey} radius={[0,4,4,0]}>{data.map((_,i)=><Cell key={i} fill={colorFn?colorFn(_,i):BLUE}/>)}</Bar>
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}
+
+function PortfolioChart({ data, loading, height=280 }) {
+  if (loading) return (
+    <div style={{height,display:"flex",alignItems:"center",justifyContent:"center",color:C.txtMuted,gap:8,fontSize:12}}>
+      <style>{`@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}`}</style>
+      <span style={{animation:"spin 1s linear infinite",display:"inline-block",fontSize:16}}>⟳</span>
+      Loading price history from Yahoo Finance…
+    </div>
+  );
+  if (!data?.length) return (
+    <div style={{height,display:"flex",alignItems:"center",justifyContent:"center",flexDirection:"column",gap:6,color:C.txtMuted,fontSize:12,textAlign:"center",padding:20}}>
+      <div style={{fontSize:24}}>📅</div>
+      <div>Add a <strong>Purchase Date</strong> to your holdings to see the real portfolio timeline.<br/>The chart shows actual value using historical prices, not simulation.</div>
+    </div>
+  );
+  const hasCost = data.some(p => p.cost != null);
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <ComposedChart data={data} margin={{top:4,right:10,left:40,bottom:4}}>
+        <defs>
+          <linearGradient id="valueGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="5%"  stopColor={BLUE}  stopOpacity={0.22}/>
+            <stop offset="95%" stopColor={BLUE}  stopOpacity={0}/>
+          </linearGradient>
+          <linearGradient id="costGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="5%"  stopColor={AMBER} stopOpacity={0.15}/>
+            <stop offset="95%" stopColor={AMBER} stopOpacity={0}/>
+          </linearGradient>
+        </defs>
+        <CartesianGrid strokeDasharray="3 3" stroke={C.grid}/>
+        <XAxis dataKey="date" tick={{fill:C.txtMuted,fontSize:10}} tickCount={8} axisLine={false} tickLine={false}/>
+        <YAxis tick={{fill:C.txtMuted,fontSize:10}} tickFormatter={v=>"$"+Math.round(v/1000)+"k"} axisLine={false} tickLine={false}/>
+        <RTooltip formatter={(v,n)=>["$"+fmt(v),n]} contentStyle={{background:C.cardBg,border:`1px solid ${C.cardBorder}`,borderRadius:10,fontSize:12}}/>
+        <Legend formatter={v=><span style={{color:C.txtSecond,fontSize:11}}>{v}</span>}/>
+        <Area type="monotone" dataKey="value" name="Market Value" stroke={BLUE}  strokeWidth={2.5} fill="url(#valueGrad)" dot={false} connectNulls/>
+        {hasCost && <Area type="monotone" dataKey="cost" name="Cost Basis" stroke={AMBER} strokeWidth={1.5} fill="url(#costGrad)"  dot={false} strokeDasharray="4 2" connectNulls/>}
+      </ComposedChart>
+    </ResponsiveContainer>
+  );
+}
+
+function GroupedBarChart({ data, keys, colors, height=280 }) {
+  if (!data?.length) return null;
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <BarChart data={data} margin={{top:4,right:10,left:0,bottom:4}}>
+        <CartesianGrid strokeDasharray="3 3" stroke={C.grid} vertical={false}/>
+        <XAxis dataKey="period" tick={{fill:C.txtSecond,fontSize:11,fontWeight:600}} axisLine={false} tickLine={false}/>
+        <YAxis tick={{fill:C.txtMuted,fontSize:10}} tickFormatter={v=>v+"%"} axisLine={false} tickLine={false}/>
+        <RTooltip formatter={(v,n)=>[v!=null?v.toFixed(1)+"%":"—",n]} contentStyle={{background:C.cardBg,border:`1px solid ${C.cardBorder}`,borderRadius:10,fontSize:12}}/>
+        <Legend formatter={v=><span style={{color:C.txtSecond,fontSize:11}}>{v}</span>}/>
+        {keys.map((k,i) => <Bar key={k} dataKey={k} fill={colors[i]} radius={[4,4,0,0]} maxBarSize={26}/>)}
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}
+
+// ─── UI primitives ────────────────────────────────────────────────────────────
+function Card({ children, style={} }) {
+  return <div style={{background:C.cardBg,borderRadius:20,padding:24,border:`1px solid ${C.cardBorder}`,boxShadow:C.shadow,...style}}>{children}</div>;
+}
+function StatCard({label,value,sub,subColor,icon,accent}) {
+  return (
+    <div style={{background:C.cardBg,borderRadius:16,padding:"16px 20px",border:`1px solid ${C.cardBorder}`,flex:1,minWidth:150,boxShadow:C.shadow,borderTop:`3px solid ${accent||C.cardBorder}`}}>
+      <div style={{color:C.txtMuted,fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:1,marginBottom:5}}>{icon&&<span style={{marginRight:4}}>{icon}</span>}{label}</div>
+      <div style={{color:C.txtPrimary,fontSize:22,fontWeight:700,lineHeight:1.2}}>{value}</div>
+      {sub&&<div style={{color:subColor||C.txtMuted,fontSize:12,fontWeight:600,marginTop:3}}>{sub}</div>}
+    </div>
+  );
+}
+function TabBtn({label,active,onClick,icon}) {
+  return (
+    <button onClick={onClick} style={{padding:"9px 16px",border:"none",cursor:"pointer",borderRadius:10,fontWeight:600,fontSize:13,background:active?"linear-gradient(135deg,#6366f1,#8b5cf6)":"transparent",color:active?"#fff":C.txtMuted,boxShadow:active?"0 4px 15px rgba(99,102,241,0.25)":"none",transition:"all 0.15s"}}>
+      {icon&&<span style={{marginRight:5}}>{icon}</span>}{label}
+    </button>
+  );
+}
+function Pill({label,value,color,tipKey}) {
+  return (
+    <div style={{background:C.cardBg,borderRadius:12,padding:"14px 18px",border:`1px solid ${C.cardBorder}`,flex:1,minWidth:130,boxShadow:C.shadowSm,borderLeft:`3px solid ${color||BLUE}`}}>
+      <div style={{color:C.txtMuted,fontSize:9,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8,marginBottom:5,display:"flex",alignItems:"center"}}>{label}{tipKey&&<InfoTip tipKey={tipKey}/>}</div>
+      <div style={{color:color||C.txtPrimary,fontSize:19,fontWeight:700}}>{value}</div>
+    </div>
+  );
+}
+function SectorBadge({sector}) {
+  const c=secColor(sector);
+  return <span style={{background:c+"18",color:c,padding:"2px 8px",borderRadius:6,fontSize:11,fontWeight:600,whiteSpace:"nowrap"}}>{sector==="Unknown"?"—":sector}</span>;
+}
+
+// ─── Add Asset Modal ──────────────────────────────────────────────────────────
+function AddModal({type,onAdd,onClose}) {
+  const [form,setForm] = useState({});
+  const up = (k,v) => setForm(p=>({...p,[k]:v}));
+  const inp  = {width:"100%",padding:"9px 13px",borderRadius:10,border:`1px solid ${C.cardBorder}`,background:"#f9f7f4",color:C.txtPrimary,fontSize:13,outline:"none",boxSizing:"border-box"};
+  const lbl  = {color:C.txtSecond,fontSize:11,fontWeight:600,display:"block",marginBottom:4,textTransform:"uppercase",letterSpacing:0.5};
+  const accents={stock:BLUE,gold:AMBER,nps:GREEN,super:CYAN,other:"#ec4899",cash:TEAL};
+  const titles ={stock:"Add Stock",gold:"Add Gold",nps:"Add NPS",super:"Add Super",other:"Add Other",cash:"Add Cash"};
+  const fields ={
+    gold:  [["name","Description"],["grams","Grams"],["purchasePrice","Purchase Price/gram (₹)"]],
+    nps:   [["name","Account Name"],["totalInvested","Invested (₹)"],["currentValue","Current Value (₹)"],["startDate","Start Date"]],
+    super: [["name","Fund Name"],["totalContributed","Total Contributed (AUD)"],["currentValue","Current Value (AUD)"],["employer","Employer (optional)"]],
+    other: [["name","Asset Name"],["invested","Invested"],["currentValue","Current Value"],["currency","Currency (USD/INR)"],["notes","Notes (optional)"]],
+    cash:  [["name","Description"],["amount","Amount"],["currency","Currency (USD/INR/AUD)"]],
+  };
+  const accent = accents[type]||BLUE;
+  const submit = () => {
+    if (type==="stock") { if (!form.ticker||!form.shares) return; const t=form.ticker.toUpperCase(); onAdd({...form,ticker:t,sector:getSector(t),assetType:"stock",id:Date.now()}); }
+    else if (type==="cash") { if (!form.amount) return; onAdd({...form,assetType:"cash",id:Date.now(),currency:form.currency||"USD"}); }
+    else { const req=(fields[type]||[]).filter(f=>!["notes","employer","startDate","expiry","type","currency"].includes(f[0])); if (req.some(f=>!form[f[0]])) return; onAdd({...form,assetType:type,id:Date.now()}); }
+    onClose();
+  };
+  return (
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.35)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000,padding:20}} onClick={onClose}>
+      <div style={{background:C.cardBg,borderRadius:20,padding:26,width:420,maxHeight:"85vh",overflowY:"auto",borderTop:`4px solid ${accent}`,boxShadow:"0 20px 60px rgba(0,0,0,0.15)"}} onClick={e=>e.stopPropagation()}>
+        <h3 style={{margin:"0 0 18px",color:C.txtPrimary,fontSize:18,fontWeight:700}}>{titles[type]||"Add"}</h3>
+        {type==="stock" ? (
+          <div style={{display:"flex",flexDirection:"column",gap:12}}>
+            {[["Ticker","ticker","text"],["Company Name","name","text"],["Shares","shares","number"],["Avg Cost ($)","avgCost","number"],["Current Price ($)","currentPrice","number"],["Purchase Date","purchaseDate","date"]].map(([l,k,t])=>(
+              <div key={k}><label style={lbl}>{l}{k==="purchaseDate"&&<span style={{color:C.txtMuted,fontWeight:400}}> (for real chart)</span>}</label>
+              <input style={{...inp,textTransform:k==="ticker"?"uppercase":"none"}} type={t} value={form[k]||""} onChange={e=>up(k,k==="ticker"?e.target.value.toUpperCase():e.target.value)}/></div>
+            ))}
+          </div>
+        ) : (
+          <div style={{display:"flex",flexDirection:"column",gap:12}}>
+            {(fields[type]||[]).map(([k,l])=>(
+              <div key={k}><label style={lbl}>{l}</label><input style={inp} value={form[k]||""} onChange={e=>up(k,e.target.value)} placeholder={l}/></div>
+            ))}
+          </div>
+        )}
+        <div style={{display:"flex",gap:10,marginTop:20}}>
+          <button onClick={onClose} style={{flex:1,padding:11,borderRadius:10,border:`1px solid ${C.cardBorder}`,background:"transparent",color:C.txtSecond,fontWeight:600,cursor:"pointer"}}>Cancel</button>
+          <button onClick={submit} style={{flex:1,padding:11,borderRadius:10,border:"none",background:`linear-gradient(135deg,${accent},${accent}cc)`,color:"#fff",fontWeight:700,cursor:"pointer",boxShadow:`0 4px 14px ${accent}44`}}>Add</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+function PortfolioTracker() {
+  const [tab,      setTab]      = useState("networth");
+  const [stocks,   setStocks]   = useState(DEMO_STOCKS);
+  const [gold,     setGold]     = useState(DEMO_GOLD);
+  const [nps,      setNps]      = useState(DEMO_NPS);
+  const [superAnn, setSuper]    = useState(DEMO_SUPER);
+  const [other,    setOther]    = useState([]);
+  const [cash,     setCash]     = useState(DEMO_CASH);
+  const [modal,    setModal]    = useState(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const [benchmarks,  setBenchmarks]  = useState(null);
+  const [bmLoading,   setBmLoading]   = useState(false);
+  const [bmSource,    setBmSource]    = useState("");
+
+  const [priceHistory, setPriceHistory] = useState({});
+  const [histLoading,  setHistLoading]  = useState(false);
+
+  const [quoteData,     setQuoteData]     = useState({});
+  const [quotesLoading, setQuotesLoading] = useState(false);
+  const [quotesUpdated, setQuotesUpdated] = useState(null);
+
+  const [goldSpotUSD,    setGoldSpotUSD]    = useState(null);
+  const [goldPriceLabel, setGoldPriceLabel] = useState("loading");
+
+  const usdInr=84.0, audUsd=0.64, audInr=audUsd*usdInr;
+  const TROY_OZ_TO_GRAM = 31.1035;
+  const gold22k = goldSpotUSD
+    ? Math.round((goldSpotUSD / TROY_OZ_TO_GRAM) * usdInr * (22/24))
+    : 13200;
+
+  useEffect(()=>{
+    setBmLoading(true);
+    Promise.all(BM_CFG.map(async bm => {
+      const returns = await fetchAllReturns(bm.sym);
+      return { ...bm, ...returns };
+    }))
+    .then(data => {
+      setBenchmarks(data);
+      setBmSource(data.some(d=>d.ytd!=null)?"live":"unavailable");
+      setBmLoading(false);
+    })
+    .catch(()=>{ setBmSource("unavailable"); setBmLoading(false); });
+  },[]);
+
+  useEffect(()=>{
+    yfFetch("GC=F","5d","1d")
+      .then(d=>{
+        const pts = yfParse(d);
+        if (pts.length) {
+          const latest = pts[pts.length-1].close;
+          setGoldSpotUSD(latest);
+          setGoldPriceLabel("live");
+        } else {
+          setGoldPriceLabel("unavailable");
+        }
+      })
+      .catch(()=>setGoldPriceLabel("unavailable"));
+  },[]);
+
+  useEffect(()=>{
+    const tickers = [...new Set(stocks.map(s=>s.ticker))];
+    const toFetch = tickers.filter(t=>quoteData[t]===undefined);
+    if (!toFetch.length) return;
+    setQuotesLoading(true);
+    fetchQuotes(toFetch)
+      .then(results => {
+        const updates = {};
+        toFetch.forEach(t=>{ updates[t]=null; });
+        results.forEach(q=>{
+          updates[q.symbol] = {
+            price       : q.regularMarketPrice,
+            changePercent: q.regularMarketChangePercent,
+            marketCap   : q.marketCap,
+            pe          : q.trailingPE          ?? null,
+            forwardPE   : q.forwardPE           ?? null,
+            beta        : q.beta                ?? null,
+            high52      : q.fiftyTwoWeekHigh    ?? null,
+            low52       : q.fiftyTwoWeekLow     ?? null,
+            eps         : q.epsTrailingTwelveMonths ?? null,
+            divYield    : q.trailingAnnualDividendYield ?? null,
+            name        : q.shortName           ?? null,
+          };
+        });
+        setQuoteData(p=>({...p,...updates}));
+        setQuotesUpdated(new Date());
+        setQuotesLoading(false);
+      })
+      .catch(()=>{
+        const failed = {};
+        toFetch.forEach(t=>{ failed[t]=null; });
+        setQuoteData(p=>({...p,...failed}));
+        setQuotesLoading(false);
+      });
+  },[stocks]);
+
+  useEffect(()=>{
+    const tickers = [...new Set(stocks.map(s=>s.ticker))];
+    const toFetch = tickers.filter(t=>priceHistory[t]===undefined);
+    if (!toFetch.length) return;
+    setHistLoading(true);
+    Promise.all(toFetch.map(async t => [t, await fetchYFWeekly(t)]))
+      .then(results => {
+        const updates = {};
+        toFetch.forEach(t=>{ updates[t]=null; });
+        results.forEach(([t,h])=>{ if(h?.length) updates[t]=h; });
+        setPriceHistory(p=>({...p,...updates}));
+        setHistLoading(false);
+      })
+      .catch(()=>{
+        const failed = {};
+        toFetch.forEach(t=>{ failed[t]=null; });
+        setPriceHistory(p=>({...p,...failed}));
+        setHistLoading(false);
+      });
+  },[stocks]);
+
+  const addAsset = data => {
+    if (data.assetType==="stock") {
+      const ns = {ticker:data.ticker.toUpperCase(),name:data.name||data.ticker,shares:safeNum(data.shares),avgCost:safeNum(data.avgCost),currentPrice:safeNum(data.currentPrice)||safeNum(data.avgCost),dailyChange:0,sector:data.sector||getSector(data.ticker),pe:null,ytdReturn:null,return1y:null,return3y:null,return5y:null,purchaseDate:data.purchaseDate||null};
+      setStocks(p=>aggregateStocks([...p,ns]));
+    } else if (data.assetType==="gold")  setGold(p=>[...p,{...data,grams:String(safeNum(data.grams)),purchasePrice:String(safeNum(data.purchasePrice))}]);
+    else if (data.assetType==="nps")   setNps(p=>[...p,{...data,totalInvested:String(safeNum(data.totalInvested)),currentValue:String(safeNum(data.currentValue))}]);
+    else if (data.assetType==="super") setSuper(p=>[...p,{...data,totalContributed:String(safeNum(data.totalContributed)),currentValue:String(safeNum(data.currentValue))}]);
+    else if (data.assetType==="cash")  setCash(p=>[...p,{id:data.id,name:data.name||"Cash",amount:String(safeNum(data.amount)),currency:data.currency||"USD"}]);
+    else setOther(p=>[...p,{...data,invested:String(safeNum(data.invested)),currentValue:String(safeNum(data.currentValue))}]);
+  };
+  const byId = (setter,id) => setter(p=>p.filter(a=>a.id!==id));
+
+  const clearAllStocks = () => {
+    setStocks([]);
+    setPriceHistory({});
+    setQuoteData({});
+    setQuotesUpdated(null);
+    setConfirmClear(false);
+  };
+
+  const refreshQuotes = () => {
+    setQuoteData({});
+    setQuotesUpdated(null);
+  };
+
+  const m = useMemo(()=>{
+    const livePrice  = h => safeNum(quoteData[h.ticker]?.price       ?? h.currentPrice);
+    const liveChange = h => safeNum(quoteData[h.ticker]?.changePercent?? h.dailyChange);
+    const livePE     = h => quoteData[h.ticker]?.pe                   ?? h.pe;
+
+    const stockVal  = stocks.reduce((s,h)=>s+safeNum(h.shares)*livePrice(h),0);
+    const stockCost = stocks.reduce((s,h)=>s+safeNum(h.shares)*safeNum(h.avgCost),0);
+    const stockGain = stockVal-stockCost;
+    const dailyPnL  = stocks.reduce((s,h)=>s+safeNum(h.shares)*livePrice(h)*liveChange(h)/100,0);
+    const goldValINR  = gold.reduce((s,g)=>s+safeNum(g.grams)*gold22k,0);
+    const goldCostINR = gold.reduce((s,g)=>s+safeNum(g.grams)*safeNum(g.purchasePrice),0);
+    const goldValUSD  = goldValINR/usdInr, goldGainINR=goldValINR-goldCostINR;
+    const npsValINR  = nps.reduce((s,n)=>s+safeNum(n.currentValue),0);
+    const npsCostINR = nps.reduce((s,n)=>s+safeNum(n.totalInvested),0);
+    const npsValUSD  = npsValINR/usdInr;
+    const superValAUD  = superAnn.reduce((s,n)=>s+safeNum(n.currentValue),0);
+    const superCostAUD = superAnn.reduce((s,n)=>s+safeNum(n.totalContributed),0);
+    const superValUSD  = superValAUD*audUsd, superValINR=superValAUD*audInr, superGainAUD=superValAUD-superCostAUD;
+    const otherVal  = other.reduce((s,a)=>{const v=safeNum(a.currentValue);return s+((a.currency||"USD")==="INR"?v/usdInr:v);},0);
+    const otherCost = other.reduce((s,a)=>{const v=safeNum(a.invested);   return s+((a.currency||"USD")==="INR"?v/usdInr:v);},0);
+    const cashValUSD = cash.reduce((s,c)=>{const a=safeNum(c.amount);return s+(c.currency==="INR"?a/usdInr:c.currency==="AUD"?a*audUsd:a);},0);
+
+    const totalNetWorthUSD = stockVal+goldValUSD+npsValUSD+superValUSD+otherVal+cashValUSD;
+    const totalNetWorthINR = totalNetWorthUSD*usdInr;
+    const totalNetWorthAUD = totalNetWorthUSD/audUsd;
+    const totalCostUSD = stockCost+goldCostINR/usdInr+npsCostINR/usdInr+(superCostAUD*audInr)/usdInr+otherCost;
+    const totalGainUSD = totalNetWorthUSD-totalCostUSD-cashValUSD;
+
+    const assetBreakdown=[
+      {name:"Stocks", value:Math.round(stockVal*100)/100,   color:BLUE},
+      {name:"Gold",   value:Math.round(goldValUSD*100)/100, color:AMBER},
+      {name:"NPS",    value:Math.round(npsValUSD*100)/100,  color:GREEN},
+      {name:"Super",  value:Math.round(superValUSD*100)/100,color:CYAN},
+      {name:"Cash",   value:Math.round(cashValUSD*100)/100, color:TEAL},
+      {name:"Other",  value:Math.round(otherVal*100)/100,   color:"#ec4899"},
+    ].filter(a=>a.value>0);
+
+    const secMap={};
+    stocks.forEach(h=>{const s=(h.sector&&h.sector!=="Unknown")?h.sector:getSector(h.ticker);const v=safeNum(h.shares)*livePrice(h);secMap[s]=(secMap[s]||0)+v;});
+    const sectors     = Object.entries(secMap).map(([name,value])=>({name,value:Math.round(value*100)/100})).sort((a,b)=>b.value-a.value);
+    const topHoldings = stocks.map(h=>({name:h.ticker,value:safeNum(h.shares)*livePrice(h)})).sort((a,b)=>b.value-a.value);
+    const taxData     = stocks.map(h=>{const sh=safeNum(h.shares),cp=livePrice(h),ac=safeNum(h.avgCost),mv=sh*cp,cb=sh*ac,ug=mv-cb,up=cb>0?(ug/cb*100):0;return{...h,shares:sh,currentPrice:cp,marketValue:mv,costBasis:cb,unrealizedGain:ug,unrealizedPct:up};});
+
+    let wPeN=0,wPeD=0,wYTD=0,wYTDd=0,w1Y=0,w1Yd=0,w3Y=0,w3Yd=0,w5Y=0,w5Yd=0;
+    stocks.forEach(h=>{
+      const w=safeNum(h.shares)*livePrice(h);
+      const pe=livePE(h);
+      if(pe!=null&&pe>0&&pe<1000){wPeN+=pe*w;wPeD+=w;}
+      if(h.ytdReturn!=null){wYTD+=h.ytdReturn*w;wYTDd+=w;}
+      if(h.return1y!=null) {w1Y+=h.return1y*w; w1Yd+=w;}
+      if(h.return3y!=null) {w3Y+=h.return3y*w; w3Yd+=w;}
+      if(h.return5y!=null) {w5Y+=h.return5y*w; w5Yd+=w;}
+    });
+    const wPE=wPeD>0?wPeN/wPeD:null;
+    const pYTD=wYTDd>0?wYTD/wYTDd:null, p1Y=w1Yd>0?w1Y/w1Yd:null, p3Y=w3Yd>0?w3Y/w3Yd:null, p5Y=w5Yd>0?w5Y/w5Yd:null;
+
+    const sorted=[...stocks].sort((a,b)=>safeNum(b.shares)*livePrice(b)-safeNum(a.shares)*livePrice(a));
+    const weights=sorted.map(h=>stockVal>0?(safeNum(h.shares)*livePrice(h))/stockVal:0);
+    const top3=weights.slice(0,3).reduce((s,v)=>s+v,0)*100;
+    const top5=weights.slice(0,5).reduce((s,v)=>s+v,0)*100;
+    const hhi=weights.reduce((s,v)=>s+v*v,0)*10000;
+    const sectorCount=Object.keys(secMap).length;
+    const stockGainPct = stockCost>0?(stockGain/stockCost*100):0;
+
+    return {stockVal,stockCost,stockGain,stockGainPct,dailyPnL,goldValINR,goldCostINR,goldGainINR,goldValUSD,npsValINR,npsCostINR,npsValUSD,superValAUD,superCostAUD,superGainAUD,superValINR,superValUSD,otherVal,cashValUSD,totalNetWorthUSD,totalNetWorthINR,totalNetWorthAUD,totalCostUSD,totalGainUSD,assetBreakdown,sectors,topHoldings,taxData,wPE,pYTD,p1Y,p3Y,p5Y,top3,top5,hhi,sectorCount,sorted,weights};
+  },[stocks,gold,nps,superAnn,other,cash,goldSpotUSD,quoteData]);
+
+  const portfolioTimeline = useMemo(()=>
+    buildPortfolioTimeline(stocks, priceHistory)
+  ,[stocks, priceHistory]);
+
+  const bmData = useMemo(()=>{
+    const bms = benchmarks || BM_CFG.map(b=>({...b,ytd:null,r1y:null,r3y:null,r5y:null}));
+    const portVals={ytd:m.pYTD, r1y:m.p1Y, r3y:m.p3Y, r5y:m.p5Y};
+    return [{period:"YTD",key:"ytd"},{period:"1Y",key:"r1y"},{period:"3Y",key:"r3y"},{period:"5Y",key:"r5y"}]
+      .map(p=>{
+        const row={period:p.period,"My Portfolio":portVals[p.key]!=null?Math.round(portVals[p.key]*10)/10:null};
+        bms.forEach(b=>{ row[b.name]=b[p.key]!=null?Math.round(b[p.key]*10)/10:null; });
+        return row;
+      });
+  },[m.pYTD,m.p1Y,m.p3Y,m.p5Y,benchmarks]);
+
+  const bmKeys   = ["My Portfolio",...BM_CFG.map(b=>b.name)];
+  const bmColors = [BLUE,...BM_CFG.map(b=>b.color)];
+
+  const delBtn=(s={})=>({background:"rgba(239,68,68,0.08)",border:"1px solid rgba(239,68,68,0.2)",color:RED,borderRadius:8,padding:"3px 9px",cursor:"pointer",fontWeight:600,fontSize:11,...s});
+  const addBtn=(clr)=>({padding:"9px 16px",borderRadius:10,border:"none",background:clr,color:"#fff",fontWeight:600,cursor:"pointer",fontSize:12,boxShadow:`0 3px 10px ${clr}44`});
+  const th=(r=false)=>({textAlign:r?"right":"left",padding:"7px 11px",color:C.txtMuted,fontSize:9,fontWeight:700,textTransform:"uppercase",letterSpacing:0.7,borderBottom:`2px solid ${C.cardBorder}`});
+  const td=(r=false,c=null)=>({padding:"10px 11px",textAlign:r?"right":"left",color:c||C.txtSecond,fontSize:12});
+  const hasData = stocks.length||gold.length||nps.length||superAnn.length||cash.length||other.length;
+
+  const allLoaded = stocks.length>0 && stocks.every(s=>Array.isArray(priceHistory[s.ticker])&&priceHistory[s.ticker].length>0);
+  const chartMode = !stocks.length?"empty": histLoading?"loading": allLoaded?"live-prices": stocks.some(s=>s.purchaseDate)?"cost-basis":"no-dates";
+  const chartModeLabel = {
+    "live-prices":`📡 Real historical prices from Yahoo Finance`,
+    "cost-basis" :`📅 Cost basis timeline — add API for live prices`,
+    "no-dates"   :`Add purchase dates to your holdings to see a real timeline`,
+  }[chartMode] || "";
+
+  return (
+    <div style={{fontFamily:"'Inter',-apple-system,sans-serif",background:C.pageBg,minHeight:"100vh",color:C.txtPrimary,padding:"20px 24px",fontSize:13}}>
+
+      {/* Header */}
+      <div style={{background:C.cardBg,borderRadius:18,padding:"16px 22px",marginBottom:20,border:`1px solid ${C.cardBorder}`,boxShadow:C.shadowSm,display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:12}}>
+        <div>
+          <h1 style={{margin:0,fontSize:22,fontWeight:800,background:"linear-gradient(135deg,#6366f1,#06b6d4)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"}}>My Portfolio Tracker</h1>
+          <p style={{margin:"2px 0 0",color:C.txtMuted,fontSize:12}}>{new Date().toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric",year:"numeric"})}</p>
+        </div>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+          {[["stock",BLUE],["gold",AMBER],["nps",GREEN],["super",CYAN],["cash",TEAL],["other","#ec4899"]].map(([t,c])=>(
+            <button key={t} onClick={()=>setModal(t)} style={addBtn(c)}>+ {t.charAt(0).toUpperCase()+t.slice(1)}</button>
+          ))}
+        </div>
+      </div>
+
+      {/* Demo notice */}
+      <div style={{background:"rgba(99,102,241,0.06)",border:"1px solid rgba(99,102,241,0.2)",borderRadius:12,padding:"10px 16px",marginBottom:18,display:"flex",gap:10,alignItems:"center"}}>
+        <span style={{fontSize:16}}>✨</span>
+        <span style={{color:"#4338ca",fontSize:12}}><strong>Demo data loaded.</strong> Benchmark returns, stock price history, and <strong>live gold prices</strong> are fetched automatically from <strong>Yahoo Finance</strong> on load. Clear the demo holdings and add your own using the buttons above.</span>
+      </div>
+
+      {/* Tabs */}
+      {!!hasData&&(
+        <div style={{display:"flex",gap:3,marginBottom:18,background:C.tabBar,borderRadius:14,padding:4,border:`1px solid ${C.cardBorder}`,flexWrap:"wrap"}}>
+          {[["networth","🏦","Net Worth"],["stocks","📈","Stocks"],["analytics","🧠","Analytics"],["gold","🥇","Gold"],["retirement","🏛️","NPS & Super"],["tax","📊","P&L"]].map(([id,icon,label])=>(
+            <TabBtn key={id} label={label} icon={icon} active={tab===id} onClick={()=>setTab(id)}/>
+          ))}
+        </div>
+      )}
+
+      {/* ══ NET WORTH ══ */}
+      {!!hasData&&tab==="networth"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+            <StatCard accent={BLUE}    label="Net Worth (USD)" icon="💰" value={fmtUSD(m.totalNetWorthUSD)} sub={fmtPct(m.totalCostUSD>0?(m.totalGainUSD/m.totalCostUSD)*100:0)+" overall"} subColor={m.totalGainUSD>=0?GREEN:RED}/>
+            <StatCard accent={CYAN}    label="Net Worth (AUD)" icon="🇦🇺" value={fmtAUD(m.totalNetWorthAUD)} sub={`@ A$1 = $${audUsd}`}/>
+            <StatCard accent="#ec4899" label="Net Worth (INR)" icon="🇮🇳" value={fmtINR(m.totalNetWorthINR)} sub={`@ ₹${usdInr}/USD`}/>
+            <StatCard accent={m.totalGainUSD>=0?GREEN:RED} label="Total P&L" icon="📊" value={fmtUSD(m.totalGainUSD)} sub={fmtPct(m.totalCostUSD>0?(m.totalGainUSD/m.totalCostUSD)*100:0)} subColor={m.totalGainUSD>=0?GREEN:RED}/>
+            <StatCard accent={m.dailyPnL>=0?GREEN:RED} label="Today's Change" icon="⚡" value={fmtUSD(m.dailyPnL)} sub="Stocks only" subColor={m.dailyPnL>=0?GREEN:RED}/>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:18}}>
+            <Card><h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:15,fontWeight:700}}>Asset Allocation</h3><DonutChart data={m.assetBreakdown}/></Card>
+            <Card>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Portfolio Value Over Time</h3>
+                {chartModeLabel&&<span style={{fontSize:10,color:allLoaded?GREEN:AMBER,fontWeight:600}}>{chartModeLabel}</span>}
+              </div>
+              <PortfolioChart data={portfolioTimeline} loading={histLoading&&!portfolioTimeline.length} height={220}/>
+            </Card>
+          </div>
+          <Card>
+            <h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:15,fontWeight:700}}>Asset Breakdown</h3>
+            <table style={{width:"100%",borderCollapse:"collapse"}}>
+              <thead><tr>{["Asset Class","Value (USD)","Value (AUD)","Value (INR)","% of Portfolio"].map((h,i)=><th key={i} style={th(i>0)}>{h}</th>)}</tr></thead>
+              <tbody>{m.assetBreakdown.map((a,i)=>(
+                <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                  <td style={td()}><span style={{display:"inline-flex",alignItems:"center",gap:6}}><span style={{width:10,height:10,borderRadius:"50%",background:a.color,display:"inline-block"}}/>{a.name}</span></td>
+                  <td style={td(true)}>{fmtUSD(a.value)}</td>
+                  <td style={td(true)}>{fmtAUD(a.value/audUsd)}</td>
+                  <td style={td(true)}>{fmtINR(a.value*usdInr)}</td>
+                  <td style={td(true)}>{m.totalNetWorthUSD>0?((a.value/m.totalNetWorthUSD)*100).toFixed(1)+"%":"—"}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </Card>
+        </div>
+      )}
+
+      {/* ══ STOCKS ══ */}
+      {!!hasData&&tab==="stocks"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <div style={{background:"rgba(6,182,212,0.06)",border:"1px solid rgba(6,182,212,0.25)",borderRadius:14,padding:"14px 18px"}}>
+            <div style={{fontWeight:700,color:CYAN,fontSize:13,marginBottom:5}}>🔗 Connecting Your Brokerage</div>
+            <div style={{color:C.txtSecond,fontSize:12,lineHeight:1.6}}>
+              <strong>Recommended: CSV Import.</strong> Export trades from IBKR (Reports → Flex Query → Trades CSV) or any broker. Make sure your CSV includes a <em>date column</em> so the portfolio chart can show real movement.<br/>
+              <strong>IBKR Client Portal API</strong> requires a local server — not supported in-browser. <strong>Yahoo Finance</strong> unofficial API is used here for live benchmark and price history (no API key needed).<br/>
+              <strong>Monthly refresh workflow:</strong> Use the <strong>🗑 Clear All Holdings</strong> button below, then re-import your latest CSV to avoid duplicate position counts.
+            </div>
+          </div>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+            <StatCard accent={BLUE}  label="Total Invested"  icon="💸" value={fmtUSD(m.stockCost)} sub={`${stocks.length} positions`}/>
+            <StatCard accent={m.stockGain>=0?GREEN:RED} label="Total Returns"  icon="📈" value={fmtUSD(m.stockGain)} sub={fmtPct(m.stockGainPct)+" unrealised"} subColor={m.stockGain>=0?GREEN:RED}/>
+            <StatCard accent={BLUE}  label="Current Value"   icon="💰" value={fmtUSD(m.stockVal)} sub={fmtPct(m.stockCost>0?(m.stockGain/m.stockCost)*100:0)+" total return"} subColor={m.stockGain>=0?GREEN:RED}/>
+            <StatCard accent={m.dailyPnL>=0?GREEN:RED} label="Today's P&L"    icon="⚡" value={fmtUSD(m.dailyPnL)} subColor={m.dailyPnL>=0?GREEN:RED}/>
+          </div>
+          <Card>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+              <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Portfolio Value Over Time</h3>
+              {chartModeLabel&&<span style={{fontSize:10,color:allLoaded?GREEN:AMBER,background:allLoaded?"rgba(16,185,129,0.1)":"rgba(245,158,11,0.1)",padding:"3px 8px",borderRadius:6,fontWeight:600}}>{chartModeLabel}</span>}
+            </div>
+            <PortfolioChart data={portfolioTimeline} loading={histLoading&&!portfolioTimeline.length} height={260}/>
+          </Card>
+          <Card>
+            <h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:16,fontWeight:700}}>Stock Portfolio Analytics</h3>
+            <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+              <Pill label="Weighted P/E"   tipKey="pe"     value={m.wPE!=null?m.wPE.toFixed(1):"—"}  color={m.wPE!=null?(m.wPE<25?GREEN:m.wPE<40?AMBER:RED):C.txtMuted}/>
+              <Pill label="YTD Return"     tipKey="ytd"    value={m.pYTD!=null?fmtPct(m.pYTD):"—"}   color={m.pYTD!=null?(m.pYTD>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="1Y Return"      tipKey="r1y"    value={m.p1Y!=null?fmtPct(m.p1Y):"—"}     color={m.p1Y!=null?(m.p1Y>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="3Y Ann. Return" tipKey="r3y"    value={m.p3Y!=null?fmtPct(m.p3Y):"—"}     color={m.p3Y!=null?(m.p3Y>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="5Y Ann. Return" tipKey="r5y"    value={m.p5Y!=null?fmtPct(m.p5Y):"—"}     color={m.p5Y!=null?(m.p5Y>=0?GREEN:RED):C.txtMuted}/>
+            </div>
+            <p style={{color:C.txtMuted,fontSize:11,marginTop:10}}>Hover <strong>?</strong> badges to learn what each metric means. Weighted by market value.</p>
+          </Card>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:18}}>
+            <Card><h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:15,fontWeight:700}}>Sector Allocation</h3><DonutChart data={m.sectors.map(s=>({name:s.name,value:s.value,color:secColor(s.name)}))}/></Card>
+            <Card><h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:15,fontWeight:700}}>Top Holdings</h3><HorizBarChart data={m.topHoldings.slice(0,8)} valueKey="value" labelKey="name" height={220} colorFn={(_,i)=>PALETTE[i%PALETTE.length]} valueFmt={v=>"$"+Math.round(v).toLocaleString()}/></Card>
+          </div>
+          <Card>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14,flexWrap:"wrap",gap:8}}>
+              <div style={{display:"flex",alignItems:"center",gap:10}}>
+                <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Holdings ({stocks.length})</h3>
+                <span style={{fontSize:10,padding:"3px 8px",borderRadius:6,fontWeight:600,
+                  background:quotesLoading?"rgba(245,158,11,0.1)":quotesUpdated?"rgba(16,185,129,0.1)":"rgba(148,163,184,0.15)",
+                  color:quotesLoading?AMBER:quotesUpdated?GREEN:C.txtMuted}}>
+                  {quotesLoading?"⟳ Fetching live prices…":quotesUpdated?`📡 Live · ${quotesUpdated.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}`:"Prices: manual entry"}
+                </span>
+              </div>
+              <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                {!quotesLoading&&stocks.length>0&&(
+                  <button onClick={refreshQuotes} style={{padding:"6px 12px",borderRadius:8,border:`1px solid ${BLUE}44`,background:`${BLUE}0d`,color:BLUE,fontWeight:600,cursor:"pointer",fontSize:11}}>↻ Refresh Quotes</button>
+                )}
+                {confirmClear ? (
+                  <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                    <span style={{fontSize:12,color:RED,fontWeight:600}}>⚠️ Remove all {stocks.length} positions?</span>
+                    <button onClick={clearAllStocks} style={{...addBtn(RED),padding:"6px 12px",fontSize:11}}>Yes, Clear All</button>
+                    <button onClick={()=>setConfirmClear(false)} style={{padding:"6px 12px",borderRadius:8,border:`1px solid ${C.cardBorder}`,background:"transparent",color:C.txtSecond,fontWeight:600,cursor:"pointer",fontSize:11}}>Cancel</button>
+                  </div>
+                ) : (
+                  <button onClick={()=>setConfirmClear(true)} style={{...delBtn({borderRadius:9,padding:"6px 14px",fontSize:11})}}>🗑 Clear All</button>
+                )}
+              </div>
+            </div>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse",minWidth:820}}>
+                <thead><tr>{["Ticker","Name","Sector","Shares","Invested","Avg Cost","Live Price","Market Value","Return $","Return %","Day %"].map((h,i)=><th key={i} style={th(i>2)}>{h}</th>)}</tr></thead>
+                <tbody>{stocks.map((h,i)=>{
+                  const lp=safeNum(quoteData[h.ticker]?.price??h.currentPrice);
+                  const dc=safeNum(quoteData[h.ticker]?.changePercent??h.dailyChange);
+                  const mv=safeNum(h.shares)*lp, cb=safeNum(h.shares)*safeNum(h.avgCost), ug=mv-cb, up=cb>0?ug/cb*100:0;
+                  const isLive = quoteData[h.ticker]?.price != null;
+                  return(
+                    <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                      <td style={td()}><span style={{fontWeight:700,color:BLUE}}>{h.ticker}</span></td>
+                      <td style={td()}>{quoteData[h.ticker]?.name||h.name}</td>
+                      <td style={td()}><SectorBadge sector={h.sector||getSector(h.ticker)}/></td>
+                      <td style={td(true)}>{safeNum(h.shares).toLocaleString()}</td>
+                      <td style={td(true)}>{fmtUSD(cb)}</td>
+                      <td style={td(true)}>{fmtUSD(h.avgCost)}</td>
+                      <td style={td(true)}>
+                        <span style={{fontWeight:700,color:isLive?BLUE:C.txtSecond}}>{fmtUSD(lp)}</span>
+                        {isLive&&<span style={{fontSize:9,color:GREEN,marginLeft:3}}>●</span>}
+                      </td>
+                      <td style={td(true,BLUE)}>{fmtUSD(mv)}</td>
+                      <td style={td(true,ug>=0?GREEN:RED)}>{fmtUSD(ug)}</td>
+                      <td style={td(true,ug>=0?GREEN:RED)}>{fmtPct(up)}</td>
+                      <td style={td(true,dc>=0?GREEN:RED)}>{fmtPct(dc)}</td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+          </Card>
+
+          {/* Fundamentals */}
+          <Card>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+              <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Stock Fundamentals</h3>
+              <span style={{fontSize:10,padding:"3px 8px",borderRadius:6,fontWeight:600,
+                background:quotesLoading?"rgba(245,158,11,0.1)":quotesUpdated?"rgba(16,185,129,0.1)":"rgba(148,163,184,0.15)",
+                color:quotesLoading?AMBER:quotesUpdated?GREEN:C.txtMuted}}>
+                {quotesLoading?"⟳ Loading…":quotesUpdated?"📡 Yahoo Finance (live)":"Awaiting data"}
+              </span>
+            </div>
+            <p style={{color:C.txtMuted,fontSize:11,marginTop:0,marginBottom:14}}>Live market data auto-fetched from Yahoo Finance. Supports US, Indian (.NS), and Australian (.AX) tickers.</p>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse",minWidth:860,fontSize:12}}>
+                <thead>
+                  <tr>{["Ticker","Mkt Cap","P/E (TTM)","Fwd P/E","Beta","EPS (TTM)","52W High","52W Low","52W Range","Div Yield"].map((h,i)=><th key={i} style={th(i>0)}>{h}</th>)}</tr>
+                </thead>
+                <tbody>{stocks.map((h,i)=>{
+                  const q=quoteData[h.ticker];
+                  const loading=q===undefined;
+                  const na=<span style={{color:C.txtMuted}}>—</span>;
+                  const fmtMCap=v=>{if(!v)return"—";if(v>=1e12)return"$"+(v/1e12).toFixed(2)+"T";if(v>=1e9)return"$"+(v/1e9).toFixed(1)+"B";return"$"+(v/1e6).toFixed(0)+"M";};
+                  const rangeBar=q?.high52&&q?.low52&&q?.price?(()=>{
+                    const pct=Math.max(0,Math.min(100,((q.price-q.low52)/(q.high52-q.low52))*100));
+                    return(
+                      <div style={{display:"flex",alignItems:"center",gap:5,minWidth:90}}>
+                        <span style={{fontSize:9,color:C.txtMuted}}>{fmtUSD(q.low52)}</span>
+                        <div style={{flex:1,height:5,borderRadius:3,background:"#f1f5f9",position:"relative",minWidth:50}}>
+                          <div style={{position:"absolute",left:pct+"%",top:-2,width:9,height:9,borderRadius:"50%",background:BLUE,transform:"translateX(-50%)",border:"2px solid #fff",boxShadow:"0 1px 3px rgba(0,0,0,0.2)"}}/>
+                        </div>
+                        <span style={{fontSize:9,color:C.txtMuted}}>{fmtUSD(q.high52)}</span>
+                      </div>
+                    );
+                  })():na;
+                  return(
+                    <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                      <td style={td()}><span style={{fontWeight:700,color:BLUE}}>{h.ticker}</span></td>
+                      <td style={td(true)}>{loading?"⟳":fmtMCap(q?.marketCap)}</td>
+                      <td style={td(true,q?.pe!=null?(q.pe<20?GREEN:q.pe<40?AMBER:RED):null)}>{loading?"⟳":q?.pe!=null?q.pe.toFixed(1):na}</td>
+                      <td style={td(true,q?.forwardPE!=null?(q.forwardPE<18?GREEN:q.forwardPE<30?AMBER:RED):null)}>{loading?"⟳":q?.forwardPE!=null?q.forwardPE.toFixed(1):na}</td>
+                      <td style={td(true,q?.beta!=null?(q.beta<1?GREEN:q.beta<1.5?AMBER:RED):null)}>{loading?"⟳":q?.beta!=null?q.beta.toFixed(2):na}</td>
+                      <td style={td(true)}>{loading?"⟳":q?.eps!=null?fmtUSD(q.eps):na}</td>
+                      <td style={td(true)}>{loading?"⟳":q?.high52!=null?fmtUSD(q.high52):na}</td>
+                      <td style={td(true)}>{loading?"⟳":q?.low52!=null?fmtUSD(q.low52):na}</td>
+                      <td style={td(true)}>{loading?"⟳":rangeBar}</td>
+                      <td style={td(true,q?.divYield>0?GREEN:null)}>{loading?"⟳":q?.divYield!=null&&q.divYield>0?(q.divYield*100).toFixed(2)+"%":na}</td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ══ ANALYTICS ══ */}
+      {!!hasData&&tab==="analytics"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <Card>
+            <h3 style={{margin:"0 0 6px",color:C.txtPrimary,fontSize:16,fontWeight:700}}>Concentration Risk</h3>
+            <p style={{color:C.txtMuted,fontSize:11,marginBottom:14}}>How concentrated are your holdings? High HHI score = one or two stocks dominate your portfolio.</p>
+            <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:14}}>
+              <Pill label="HHI Score"      tipKey="hhi" value={Math.round(m.hhi).toLocaleString()} color={m.hhi<1000?GREEN:m.hhi<2500?AMBER:RED}/>
+              <Pill label="Top 3 Holdings"              value={m.top3.toFixed(1)+"%"} color={m.top3<40?GREEN:m.top3<60?AMBER:RED}/>
+              <Pill label="Top 5 Holdings"              value={m.top5.toFixed(1)+"%"} color={m.top5<60?GREEN:m.top5<80?AMBER:RED}/>
+              <Pill label="Sectors"                     value={m.sectorCount+" sectors"} color={m.sectorCount>=4?GREEN:m.sectorCount>=2?AMBER:RED}/>
+            </div>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
+                <thead><tr>{["Rank","Ticker","Name","Market Value","Weight","Sector"].map((h,i)=><th key={i} style={th(i>1&&i<5)}>{h}</th>)}</tr></thead>
+                <tbody>{m.sorted.slice(0,8).map((h,i)=>{
+                  const mv=safeNum(h.shares)*safeNum(h.currentPrice),w=m.stockVal>0?mv/m.stockVal*100:0;
+                  return(
+                    <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                      <td style={td()}><span style={{fontWeight:700,color:C.txtMuted}}>#{i+1}</span></td>
+                      <td style={td()}><span style={{fontWeight:700,color:BLUE}}>{h.ticker}</span></td>
+                      <td style={td()}>{h.name}</td>
+                      <td style={td(true)}>{fmtUSD(mv)}</td>
+                      <td style={td(true)}>
+                        <div style={{display:"flex",alignItems:"center",gap:6}}>
+                          <div style={{width:60,height:6,borderRadius:3,background:"#f1f5f9",overflow:"hidden"}}><div style={{width:w+"%",height:"100%",background:i<2?RED:i<4?AMBER:GREEN,borderRadius:3}}/></div>
+                          <span style={{fontWeight:700,color:i<2?RED:i<4?AMBER:GREEN}}>{w.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                      <td style={td()}><SectorBadge sector={h.sector||getSector(h.ticker)}/></td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+          </Card>
+          <Card>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+              <h3 style={{margin:0,color:C.txtPrimary,fontSize:16,fontWeight:700}}>Benchmark Comparison</h3>
+              <span style={{fontSize:10,padding:"3px 8px",borderRadius:6,fontWeight:600,
+                background:bmLoading?"rgba(245,158,11,0.1)":bmSource==="live"?"rgba(16,185,129,0.1)":"rgba(239,68,68,0.1)",
+                color:bmLoading?AMBER:bmSource==="live"?GREEN:RED}}>
+                {bmLoading?"⟳ Fetching from Yahoo Finance…":bmSource==="live"?"📡 Live data from Yahoo Finance":"⚠️ API unavailable — showing — values"}
+              </span>
+            </div>
+            <p style={{color:C.txtMuted,fontSize:11,marginBottom:14}}>Your stock portfolio vs major global indices. Benchmark returns fetched live from Yahoo Finance (SPY, QQQ, ^NSEI, ^AXJO, URTH).</p>
+            <GroupedBarChart data={bmData} keys={bmKeys} colors={bmColors} height={300}/>
+            <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:16}}>
+              {(benchmarks||BM_CFG.map(b=>({...b,ytd:null,r1y:null,r3y:null,r5y:null}))).map(b=>(
+                <div key={b.name} style={{flex:1,minWidth:130,background:b.color+"0d",border:`1px solid ${b.color}33`,borderRadius:10,padding:"10px 12px"}}>
+                  <div style={{color:b.color,fontWeight:700,fontSize:12,marginBottom:3}}>{b.name}</div>
+                  <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+                    {[["YTD",b.ytd],["1Y",b.r1y],["3Y",b.r3y],["5Y",b.r5y]].map(([lbl,v])=>(
+                      <div key={lbl} style={{fontSize:10,color:C.txtSecond}}>
+                        <span style={{color:C.txtMuted}}>{lbl} </span>
+                        <strong style={{color:v!=null?(v>=0?GREEN:RED):C.txtMuted}}>{v!=null?((v>=0?"+":"")+v.toFixed(1)+"%"):"—"}</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Card>
+          <Card>
+            <h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:16,fontWeight:700}}>Stock Portfolio Return Metrics</h3>
+            <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+              <Pill label="Weighted P/E"   tipKey="pe"     value={m.wPE!=null?m.wPE.toFixed(1):"—"}  color={m.wPE!=null?(m.wPE<25?GREEN:m.wPE<40?AMBER:RED):C.txtMuted}/>
+              <Pill label="YTD Return"     tipKey="ytd"    value={m.pYTD!=null?fmtPct(m.pYTD):"—"}   color={m.pYTD!=null?(m.pYTD>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="1Y Return"      tipKey="r1y"    value={m.p1Y!=null?fmtPct(m.p1Y):"—"}     color={m.p1Y!=null?(m.p1Y>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="3Y Ann. Return" tipKey="r3y"    value={m.p3Y!=null?fmtPct(m.p3Y):"—"}     color={m.p3Y!=null?(m.p3Y>=0?GREEN:RED):C.txtMuted}/>
+              <Pill label="5Y Ann. Return" tipKey="r5y"    value={m.p5Y!=null?fmtPct(m.p5Y):"—"}     color={m.p5Y!=null?(m.p5Y>=0?GREEN:RED):C.txtMuted}/>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ══ GOLD ══ */}
+      {!!hasData&&tab==="gold"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <div style={{background:"rgba(245,158,11,0.07)",border:"1px solid rgba(245,158,11,0.3)",borderRadius:12,padding:"10px 16px",display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
+            <div style={{color:"#92400e",fontSize:12}}>
+              <strong>🥇 Live Gold Price</strong> — fetched from Yahoo Finance (GC=F · Gold Futures, USD/oz).
+              {goldSpotUSD && <span> International spot: <strong>${goldSpotUSD.toFixed(2)}/troy oz</strong> · <strong>₹{gold22k.toLocaleString("en-IN")}/g (22k)</strong>.</span>}
+              <span style={{color:"#b45309",fontSize:11}}> Note: Indian retail prices may vary due to GST (3%) + import duty.</span>
+            </div>
+            <span style={{fontSize:10,padding:"3px 8px",borderRadius:6,fontWeight:600,
+              background:goldPriceLabel==="loading"?"rgba(245,158,11,0.1)":goldPriceLabel==="live"?"rgba(16,185,129,0.1)":"rgba(239,68,68,0.1)",
+              color:goldPriceLabel==="loading"?AMBER:goldPriceLabel==="live"?GREEN:RED}}>
+              {goldPriceLabel==="loading"?"⟳ Fetching…":goldPriceLabel==="live"?"📡 Live spot price":"⚠️ Using fallback ₹13,200/g"}
+            </span>
+          </div>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+            <StatCard accent={AMBER} label="Gold Value (INR)" icon="🥇" value={fmtINR(m.goldValINR)} sub={fmtINR(m.goldGainINR)+" unrealised"} subColor={m.goldGainINR>=0?GREEN:RED}/>
+            <StatCard accent={AMBER} label="Gold Value (USD)" icon="💛" value={fmtUSD(m.goldValUSD)} sub={`@ ₹${gold22k.toLocaleString("en-IN")}/gram (22k)`}/>
+          </div>
+          <Card>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+              <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Gold Holdings</h3>
+              <button onClick={()=>setModal("gold")} style={addBtn(AMBER)}>+ Add Gold</button>
+            </div>
+            {gold.length===0?<div style={{color:C.txtMuted,textAlign:"center",padding:20}}>No gold added yet.</div>:(
+              <table style={{width:"100%",borderCollapse:"collapse"}}>
+                <thead><tr>{["Description","Grams","Purchase Price/g","Current Value (INR)","Gain (INR)",""].map((h,i)=><th key={i} style={th(i>1&&i<5)}>{h}</th>)}</tr></thead>
+                <tbody>{gold.map((g,i)=>{const grams=safeNum(g.grams),cv=grams*gold22k,cost=grams*safeNum(g.purchasePrice),gain=cv-cost;return(
+                  <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                    <td style={td()}>{g.name}</td><td style={td(true)}>{grams.toFixed(2)}g</td>
+                    <td style={td(true)}>₹{fmt(g.purchasePrice)}</td>
+                    <td style={td(true,AMBER)}>{fmtINR(cv)}</td><td style={td(true,gain>=0?GREEN:RED)}>{fmtINR(gain)}</td>
+                    <td style={td()}><button style={delBtn()} onClick={()=>byId(setGold,g.id)}>✕</button></td>
+                  </tr>
+                );})}</tbody>
+              </table>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* ══ NPS & SUPER ══ */}
+      {!!hasData&&tab==="retirement"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+            <StatCard accent={GREEN} label="NPS Value (INR)"   icon="🏛️" value={fmtINR(m.npsValINR)}   sub={fmtINR(m.npsValINR-m.npsCostINR)+" gain"}    subColor={m.npsValINR>=m.npsCostINR?GREEN:RED}/>
+            <StatCard accent={CYAN}  label="Super Value (AUD)" icon="🇦🇺" value={fmtAUD(m.superValAUD)}  sub={fmtAUD(m.superGainAUD)+" gain"}              subColor={m.superGainAUD>=0?GREEN:RED}/>
+            <StatCard accent={CYAN}  label="Super Value (INR)" icon="🇮🇳" value={fmtINR(m.superValINR)}/>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:18}}>
+            <Card>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+                <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>NPS Accounts</h3>
+                <button onClick={()=>setModal("nps")} style={addBtn(GREEN)}>+ Add NPS</button>
+              </div>
+              {nps.map((n,i)=>{const inv=safeNum(n.totalInvested),cv=safeNum(n.currentValue),gain=cv-inv,pct=inv>0?(gain/inv)*100:0;return(
+                <div key={i} style={{background:C.rowEven,borderRadius:12,padding:"12px 14px",marginBottom:8,border:`1px solid ${C.cardBorder}`}}>
+                  <div style={{display:"flex",justifyContent:"space-between"}}><div style={{fontWeight:700,color:C.txtPrimary,fontSize:13}}>{n.name}</div><button style={delBtn()} onClick={()=>byId(setNps,n.id)}>✕</button></div>
+                  <div style={{display:"flex",gap:16,marginTop:6}}>
+                    <div style={{fontSize:12}}><span style={{color:C.txtMuted}}>Invested: </span>{fmtINR(inv)}</div>
+                    <div style={{fontSize:12}}><span style={{color:C.txtMuted}}>Current: </span><strong style={{color:GREEN}}>{fmtINR(cv)}</strong></div>
+                    <div style={{fontSize:12,color:gain>=0?GREEN:RED}}>{fmtPct(pct)}</div>
+                  </div>
+                  {n.startDate&&<div style={{fontSize:11,color:C.txtMuted,marginTop:3}}>Since {n.startDate}</div>}
+                </div>
+              );})}
+            </Card>
+            <Card>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+                <h3 style={{margin:0,color:C.txtPrimary,fontSize:15,fontWeight:700}}>Superannuation</h3>
+                <button onClick={()=>setModal("super")} style={addBtn(CYAN)}>+ Add Super</button>
+              </div>
+              {superAnn.map((s,i)=>{const cont=safeNum(s.totalContributed),cv=safeNum(s.currentValue),gain=cv-cont,pct=cont>0?(gain/cont)*100:0;return(
+                <div key={i} style={{background:C.rowEven,borderRadius:12,padding:"12px 14px",marginBottom:8,border:`1px solid ${C.cardBorder}`}}>
+                  <div style={{display:"flex",justifyContent:"space-between"}}><div style={{fontWeight:700,color:C.txtPrimary,fontSize:13}}>{s.name}</div><button style={delBtn()} onClick={()=>byId(setSuper,s.id)}>✕</button></div>
+                  <div style={{display:"flex",gap:16,marginTop:6}}>
+                    <div style={{fontSize:12}}><span style={{color:C.txtMuted}}>Contributed: </span>{fmtAUD(cont)}</div>
+                    <div style={{fontSize:12}}><span style={{color:C.txtMuted}}>Current: </span><strong style={{color:CYAN}}>{fmtAUD(cv)}</strong></div>
+                    <div style={{fontSize:12,color:gain>=0?GREEN:RED}}>{fmtPct(pct)}</div>
+                  </div>
+                  {s.employer&&<div style={{fontSize:11,color:C.txtMuted,marginTop:3}}>Employer: {s.employer}</div>}
+                </div>
+              );})}
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* ══ P&L ══ */}
+      {!!hasData&&tab==="tax"&&(
+        <div style={{display:"flex",flexDirection:"column",gap:18}}>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+            <StatCard accent={BLUE}  label="Total Invested" icon="💸"  value={fmtUSD(m.stockCost)}/>
+            <StatCard accent={m.stockGain>=0?GREEN:RED} label="Unrealised Gain" icon="📊" value={fmtUSD(m.stockGain)} sub={fmtPct(m.stockGainPct)} subColor={m.stockGain>=0?GREEN:RED}/>
+            <StatCard accent={BLUE}  label="Current Value"  icon="💰"  value={fmtUSD(m.stockVal)}/>
+          </div>
+          <Card>
+            <h3 style={{margin:"0 0 14px",color:C.txtPrimary,fontSize:15,fontWeight:700}}>Unrealised P&L by Position</h3>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse",minWidth:640}}>
+                <thead><tr>{["Ticker","Name","Shares","Avg Cost","Current Price","Market Value","Unrealised $","Unrealised %"].map((h,i)=><th key={i} style={th(i>2)}>{h}</th>)}</tr></thead>
+                <tbody>{m.taxData.sort((a,b)=>b.unrealizedGain-a.unrealizedGain).map((h,i)=>(
+                  <tr key={i} style={{background:i%2===0?C.rowEven:"transparent"}}>
+                    <td style={td()}><span style={{fontWeight:700,color:BLUE}}>{h.ticker}</span></td>
+                    <td style={td()}>{h.name}</td>
+                    <td style={td(true)}>{h.shares.toLocaleString()}</td>
+                    <td style={td(true)}>{fmtUSD(h.avgCost)}</td>
+                    <td style={td(true)}>{fmtUSD(h.currentPrice)}</td>
+                    <td style={td(true)}>{fmtUSD(h.marketValue)}</td>
+                    <td style={td(true,h.unrealizedGain>=0?GREEN:RED)}>{fmtUSD(h.unrealizedGain)}</td>
+                    <td style={td(true,h.unrealizedGain>=0?GREEN:RED)}>{fmtPct(h.unrealizedPct)}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {modal&&<AddModal type={modal} onAdd={addAsset} onClose={()=>setModal(null)}/>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(PortfolioTracker));
+  </script>
+</body>
+</html>
